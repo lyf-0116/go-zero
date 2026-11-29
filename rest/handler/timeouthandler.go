@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"path"
@@ -60,7 +61,7 @@ func (h *timeoutHandler) errorBody() string {
 func (h *timeoutHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get(headerUpgrade) == valueWebsocket ||
 		// Server-Sent Event ignore timeout.
-		r.Header.Get(headerAccept) == valueSSE {
+		isSSERequest(r) {
 		h.handler.ServeHTTP(w, r)
 		return
 	}
@@ -136,6 +137,13 @@ var _ http.Pusher = (*timeoutWriter)(nil)
 
 // Flush implements the Flusher interface.
 func (tw *timeoutWriter) Flush() {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+
+	if tw.timedOut {
+		return
+	}
+
 	flusher, ok := tw.w.(http.Flusher)
 	if !ok {
 		return
@@ -149,6 +157,19 @@ func (tw *timeoutWriter) Flush() {
 	tw.w.Write(tw.wbuf.Bytes())
 	tw.wbuf.Reset()
 	flusher.Flush()
+}
+
+func isSSERequest(r *http.Request) bool {
+	for _, accept := range r.Header.Values(headerAccept) {
+		for _, value := range strings.Split(accept, ",") {
+			mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(value))
+			if err == nil && strings.EqualFold(mediaType, valueSSE) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // Header returns the underlying temporary http.Header.

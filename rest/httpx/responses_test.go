@@ -294,6 +294,21 @@ func TestStream(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 		assert.Equal(t, "", w.Body.String())
 	})
+
+	t.Run("write error", func(t *testing.T) {
+		writer := &tracedResponseWriter{
+			headers: make(map[string][]string),
+			err:     errors.New("write failed"),
+		}
+		var calls int
+		Stream(context.Background(), writer, func(w io.Writer) bool {
+			calls++
+			_, _ = w.Write([]byte("data"))
+			return true
+		})
+
+		assert.Equal(t, 1, calls)
+	})
 }
 
 type tracedResponseWriter struct {

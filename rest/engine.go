@@ -151,7 +151,7 @@ func (ng *engine) buildChainWithNativeMiddlewares(fr featuredRoutes, route Route
 	if ng.conf.Middlewares.Shedding {
 		chn = chn.Append(handler.SheddingHandler(ng.getShedder(fr.priority), metrics))
 	}
-	if ng.conf.Middlewares.Timeout {
+	if ng.conf.Middlewares.Timeout && !fr.sse {
 		chn = chn.Append(handler.TimeoutHandler(ng.checkedTimeout(fr.timeout)))
 	}
 	if ng.conf.Middlewares.Recover {

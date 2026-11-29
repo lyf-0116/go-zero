@@ -128,7 +128,7 @@ func dumpRequest(r *http.Request) string {
 }
 
 func getSlowThreshold(r *http.Request) time.Duration {
-	if r.Header.Get(headerAccept) == valueSSE {
+	if isSSERequest(r) {
 		return sseSlowThreshold.Load()
 	} else {
 		return slowThreshold.Load()

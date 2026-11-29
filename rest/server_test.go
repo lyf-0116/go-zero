@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"bufio"
 	"crypto/tls"
 	"embed"
 	"fmt"
@@ -784,6 +785,89 @@ func TestServerEventStream(t *testing.T) {
 	}
 	check("foo")
 	check("bar")
+}
+
+func TestServerEventStreamIgnoresTimeout(t *testing.T) {
+	const frames = 4
+
+	server := MustNewServer(RestConf{
+		Timeout: 5,
+		Middlewares: MiddlewaresConf{
+			Timeout: true,
+		},
+	})
+	server.AddRoutes([]Route{
+		{
+			Method: http.MethodGet,
+			Path:   "/events",
+			Handler: func(w http.ResponseWriter, r *http.Request) {
+				flusher, ok := w.(http.Flusher)
+				if !ok {
+					http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+					return
+				}
+
+				for i := 0; i < frames; i++ {
+					if _, err := fmt.Fprintf(w, "data: %d\n\n", i); err != nil {
+						return
+					}
+					flusher.Flush()
+					time.Sleep(40 * time.Millisecond)
+				}
+			},
+		},
+	}, WithSSE(), WithTimeout(time.Millisecond))
+
+	assert.NoError(t, server.build())
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(server.serve))
+	ts.Config.WriteTimeout = 100 * time.Millisecond
+	ts.Start()
+	defer ts.Close()
+
+	tests := []struct {
+		name   string
+		accept string
+	}{
+		{
+			name: "without accept",
+		},
+		{
+			name:   "with accept parameters",
+			accept: header.ContentTypeEventStream + "; charset=utf-8",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/events", http.NoBody)
+			assert.NoError(t, err)
+			if len(test.accept) > 0 {
+				req.Header.Set("Accept", test.accept)
+			}
+
+			client := ts.Client()
+			client.Timeout = 2 * time.Second
+			resp, err := client.Do(req)
+			assert.NoError(t, err)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, header.ContentTypeEventStream, resp.Header.Get(header.ContentType))
+
+			var lines []string
+			scanner := bufio.NewScanner(resp.Body)
+			for scanner.Scan() {
+				if scanner.Text() != "" {
+					lines = append(lines, scanner.Text())
+				}
+			}
+			assert.NoError(t, scanner.Err())
+			assert.Equal(t, []string{"data: 0", "data: 1", "data: 2", "data: 3"}, lines)
+		})
+	}
 }
 
 //go:embed testdata

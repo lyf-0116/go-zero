@@ -94,12 +94,17 @@ func SetOkHandler(handler func(context.Context, any) any) {
 // The ctx is used to control the streaming loop, typically use r.Context().
 // The fn is called repeatedly until it returns false.
 func Stream(ctx context.Context, w http.ResponseWriter, fn func(w io.Writer) bool) {
+	writer := &streamWriter{writer: w}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
-			hasMore := fn(w)
+			writer.err = nil
+			hasMore := fn(writer)
+			if writer.err != nil {
+				return
+			}
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
 			}
@@ -108,6 +113,20 @@ func Stream(ctx context.Context, w http.ResponseWriter, fn func(w io.Writer) boo
 			}
 		}
 	}
+}
+
+type streamWriter struct {
+	writer io.Writer
+	err    error
+}
+
+func (w *streamWriter) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	if err != nil {
+		w.err = err
+	}
+
+	return n, err
 }
 
 // WriteJson writes v as json string into w with code.

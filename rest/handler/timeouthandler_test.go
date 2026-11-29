@@ -157,20 +157,67 @@ func TestTimeoutPanic(t *testing.T) {
 }
 
 func TestTimeoutSSE(t *testing.T) {
-	timeoutHandler := TimeoutHandler(time.Millisecond)
+	tests := []struct {
+		name   string
+		accept string
+	}{
+		{
+			name:   "exact",
+			accept: valueSSE,
+		},
+		{
+			name:   "with parameters",
+			accept: valueSSE + "; charset=utf-8",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			timeoutHandler := TimeoutHandler(time.Millisecond)
+			handler := timeoutHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(time.Millisecond * 10)
+				_, _ = fmt.Fprint(w, "data: one\n\n")
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "http://localhost", nil)
+			req.Header.Set(headerAccept, test.accept)
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+			assert.Equal(t, http.StatusOK, resp.Code)
+			assert.Equal(t, "data: one\n\n", resp.Body.String())
+		})
+	}
+}
+
+func TestTimeoutFlushAfterTimedOut(t *testing.T) {
+	handlerDone := make(chan struct{})
+	timeoutHandler := TimeoutHandler(10 * time.Millisecond)
 	handler := timeoutHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(time.Millisecond * 10)
-		r.Header.Set("Content-Type", "text/event-stream")
-		r.Header.Set("Cache-Control", "no-cache")
-		r.Header.Set("Connection", "keep-alive")
-		r.Header.Set("Transfer-Encoding", "chunked")
+		_, err := w.Write([]byte(`{"partial":`))
+		assert.NoError(t, err)
+
+		time.Sleep(50 * time.Millisecond)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(handlerDone)
 	}))
 
-	req := httptest.NewRequest(http.MethodGet, "http://localhost", nil)
-	req.Header.Set(headerAccept, valueSSE)
+	req := httptest.NewRequest(http.MethodGet, "http://localhost", http.NoBody)
 	resp := httptest.NewRecorder()
 	handler.ServeHTTP(resp, req)
-	assert.Equal(t, http.StatusOK, resp.Code)
+
+	select {
+	case <-handlerDone:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not finish")
+	}
+
+	assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+	assert.Equal(t, reason, resp.Body.String())
 }
 
 func TestTimeoutWebsocket(t *testing.T) {

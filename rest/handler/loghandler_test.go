@@ -146,6 +146,11 @@ func TestLogHandlerThresholdSelection(t *testing.T) {
 			expectedIsSSE: true,
 		},
 		{
+			name:          "SSE request with parameters",
+			acceptHeader:  valueSSE + "; charset=utf-8",
+			expectedIsSSE: true,
+		},
+		{
 			name:          "No Accept header",
 			acceptHeader:  "",
 			expectedIsSSE: false,
@@ -165,6 +170,11 @@ func TestLogHandlerThresholdSelection(t *testing.T) {
 				SetSlowThreshold(defaultSlowThreshold)
 				SetSSESlowThreshold(defaultSSESlowThreshold)
 			}()
+			if tt.expectedIsSSE {
+				assert.Equal(t, time.Millisecond*200, getSlowThreshold(req))
+			} else {
+				assert.Equal(t, time.Millisecond*100, getSlowThreshold(req))
+			}
 
 			handler := LogHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				time.Sleep(time.Millisecond * 150)
