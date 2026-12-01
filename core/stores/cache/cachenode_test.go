@@ -65,6 +65,7 @@ func TestCacheNode_DelCache(t *testing.T) {
 		assert.NoError(t, err)
 		t.Cleanup(func() {
 			timingWheel.Store(old)
+			cleanState.reset()
 		})
 
 		r, err := miniredis.Run()
@@ -74,7 +75,12 @@ func TestCacheNode_DelCache(t *testing.T) {
 
 		node := NewNode(redis.New(r.Addr(), redis.Cluster()), syncx.NewSingleFlight(),
 			NewStat("any"), errTestNotFound)
-		assert.NoError(t, node.Del("foo", "bar"))
+		delErr := node.Del("foo", "bar")
+		assert.Error(t, delErr)
+		assert.True(t, errors.Is(delErr, ErrDelCache))
+		assert.True(t, cleanState.isPending("foo"))
+		assert.True(t, cleanState.isPending("bar"))
+		assert.Empty(t, DirtyCacheKeys())
 		ticker.Tick()
 		runtime.Gosched()
 	})

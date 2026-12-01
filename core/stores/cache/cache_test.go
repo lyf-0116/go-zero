@@ -183,7 +183,9 @@ func TestCache_SetDel(t *testing.T) {
 		c := New(conf, syncx.NewSingleFlight(), NewStat("mock"), errPlaceholder)
 		r1.SetError("mock error")
 		r2.SetError("mock error")
-		assert.NoError(t, c.Del("a", "b", "c"))
+		delErr := c.Del("a", "b", "c")
+		assert.Error(t, delErr)
+		assert.True(t, errors.Is(delErr, ErrDelCache))
 	})
 }
 

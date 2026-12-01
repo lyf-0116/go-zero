@@ -278,7 +278,14 @@ func TestStatCacheFails(t *testing.T) {
 	log.SetOutput(io.Discard)
 	defer log.SetOutput(os.Stdout)
 
-	r := redis.New("localhost:59999")
+	mr, err := miniredis.Run()
+	assert.NoError(t, err)
+	defer mr.Close()
+	// Fail every redis command in-process instead of dialing a dead
+	// address, so the failure path is exercised deterministically and fast.
+	mr.SetError("mock redis error")
+
+	r := redis.New(mr.Addr())
 	c := NewNodeConn(dummySqlConn{}, r, cache.WithExpiry(time.Second*10))
 
 	for i := 0; i < 20; i++ {
@@ -528,11 +535,16 @@ func TestCachedConnExecDropCacheFailed(t *testing.T) {
 	var conn trackedConn
 	r := redis.New("anyredis:8888")
 	c := NewNodeConn(&conn, r, cache.WithExpiry(time.Second*10))
-	_, err := c.Exec(func(conn sqlx.SqlConn) (result sql.Result, e error) {
+	res, err := c.Exec(func(conn sqlx.SqlConn) (result sql.Result, e error) {
 		return conn.Exec("delete from user_table where id='kevin'")
 	}, key)
-	// async background clean, retry logic
-	assert.Nil(t, err)
+	// The DB exec ran (the dummy returns a nil result), but the synchronous
+	// cache deletion failed; ExecCtx surfaces the invalidation error while
+	// the cleaner keeps retrying the same key in the background.
+	assert.Error(t, err)
+	assert.True(t, errors.Is(err, cache.ErrDelCache))
+	assert.Nil(t, res)
+	assert.True(t, conn.execValue)
 }
 
 func TestCachedConnQueryRows(t *testing.T) {

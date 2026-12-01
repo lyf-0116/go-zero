@@ -3,6 +3,8 @@ package sqlc
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/zeromicro/go-zero/core/stores/cache"
@@ -100,6 +102,8 @@ func (cc CachedConn) Exec(exec ExecFn, keys ...string) (sql.Result, error) {
 // If DB operation succeeds, it will delete cache with given keys,
 // if DB operation fails, it will return nil result and non-nil error,
 // if DB operation succeeds but cache deletion fails, it will return result and non-nil error.
+// The invalidation error wraps cache.ErrDelCache, so callers can tell the
+// write has already taken effect and should not replay the exec.
 func (cc CachedConn) ExecCtx(ctx context.Context, exec ExecCtxFn, keys ...string) (
 	sql.Result, error) {
 	res, err := exec(ctx, cc.db)
@@ -107,7 +111,13 @@ func (cc CachedConn) ExecCtx(ctx context.Context, exec ExecCtxFn, keys ...string
 		return nil, err
 	}
 
-	return res, cc.DelCacheCtx(ctx, keys...)
+	delErr := cc.DelCacheCtx(ctx, keys...)
+	if delErr != nil {
+		return res, fmt.Errorf("exec succeeded but cache invalidation failed for keys %q: %w",
+			strings.Join(keys, ","), delErr)
+	}
+
+	return res, nil
 }
 
 // ExecNoCache runs exec with given sql statement, without affecting cache.

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zeromicro/go-zero/core/errorx"
 	"github.com/zeromicro/go-zero/core/jsonx"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/mathx"
@@ -26,6 +27,12 @@ const (
 
 // indicates there is no such value associate with the key
 var errPlaceholder = errors.New("placeholder")
+
+// ErrDelCache is wrapped by DelCtx when one or more cache keys cannot be
+// deleted synchronously. It lets callers distinguish a cache invalidation
+// failure from a failure of the preceding database write; the write itself
+// may already have taken effect when this error is returned.
+var ErrDelCache = errors.New("failed to delete cache keys")
 
 type cacheNode struct {
 	rds            *redis.Redis
@@ -73,16 +80,21 @@ func (c cacheNode) DelCtx(ctx context.Context, keys ...string) error {
 	}
 
 	logger := logx.WithContext(ctx)
-	if len(keys) > 1 && c.rds.Type == redis.ClusterType {
-		for _, key := range keys {
-			if _, err := c.rds.DelCtx(ctx, key); err != nil {
-				logger.Errorf("failed to clear cache with key: %q, error: %v", key, err)
-				c.asyncRetryDelCache(key)
-			}
+	var be errorx.BatchError
+	for _, key := range keys {
+		if _, err := c.rds.DelCtx(ctx, key); err != nil {
+			logger.Errorf("failed to clear cache with key: %q, error: %v", key, err)
+			c.asyncRetryDelCache(key)
+			be.Add(fmt.Errorf("delete cache key %q: %w", key, err))
+		} else {
+			// The deletion was confirmed, so any exhausted-dirty record for
+			// this key is stale and can be cleared.
+			cleanState.clearDirty(key)
 		}
-	} else if _, err := c.rds.DelCtx(ctx, keys...); err != nil {
-		logger.Errorf("failed to clear cache with keys: %q, error: %v", formatKeys(keys), err)
-		c.asyncRetryDelCache(keys...)
+	}
+
+	if be.NotNil() {
+		return fmt.Errorf("%w: %w", ErrDelCache, be.Err())
 	}
 
 	return nil
@@ -177,11 +189,11 @@ func (c cacheNode) aroundDuration(duration time.Duration) time.Duration {
 	return c.unstableExpiry.AroundDuration(duration)
 }
 
-func (c cacheNode) asyncRetryDelCache(keys ...string) {
-	AddCleanTask(func() error {
-		_, err := c.rds.Del(keys...)
+func (c cacheNode) asyncRetryDelCache(key string) {
+	AddCleanTask(key, func() error {
+		_, err := c.rds.Del(key)
 		return err
-	}, keys...)
+	})
 }
 
 func (c cacheNode) doGetCache(ctx context.Context, key string, v any) error {
