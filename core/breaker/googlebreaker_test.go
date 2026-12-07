@@ -34,6 +34,12 @@ func getGoogleBreaker() *googleBreaker {
 	}
 }
 
+func newProductionGoogleBreaker() *googleBreaker {
+	b := getGoogleBreaker()
+	b.k = k
+	return b
+}
+
 func markSuccessWithDuration(b *googleBreaker, count int, sleep time.Duration) {
 	for i := 0; i < count; i++ {
 		b.markSuccess()
@@ -265,6 +271,178 @@ func TestGoogleBreakerHistory(t *testing.T) {
 		assert.Equal(t, int64(0), result.accepts)
 		assert.Equal(t, int64(0), result.total)
 	})
+
+	t.Run("mixed buckets are counted as failing buckets", func(t *testing.T) {
+		b := getGoogleBreaker()
+		// success and failure land in the same bucket, which used to reset
+		// the failing bucket counter and made such windows invisible.
+		b.markFailure()
+		b.markSuccess()
+		result := b.history()
+		assert.Equal(t, int64(1), result.failingBuckets)
+		assert.Equal(t, int64(0), result.workingBuckets)
+		assert.Equal(t, int64(1), result.accepts)
+		assert.Equal(t, int64(2), result.total)
+	})
+}
+
+func TestGoogleBreakerDropRatioTracksFailureRate(t *testing.T) {
+	// The rejection ratio has to rise together with the failure rate instead
+	// of staying near zero when successes and failures share the window.
+	build := func(failures, successes int) *googleBreaker {
+		b := newProductionGoogleBreaker()
+		for i := 0; i < failures; i++ {
+			b.markFailure()
+		}
+		for i := 0; i < successes; i++ {
+			b.markSuccess()
+		}
+		return b
+	}
+
+	dropRatio := func(b *googleBreaker, total int) float64 {
+		var dropped int
+		for i := 0; i < total; i++ {
+			if err := b.accept(); err != nil {
+				dropped++
+			}
+		}
+		return float64(dropped) / float64(total)
+	}
+
+	// 10% failures, plenty of traffic: self protection keeps the breaker closed.
+	light := build(100, 900)
+	assert.Less(t, dropRatio(light, 2000), 0.1)
+
+	// 50% failures: the breaker starts shedding a meaningful share of traffic.
+	medium := build(500, 500)
+	mediumRatio := dropRatio(medium, 2000)
+	assert.Greater(t, mediumRatio, 0.2)
+
+	// 90% failures with sporadic successes: the breaker must shed most traffic.
+	heavy := build(900, 100)
+	heavyRatio := dropRatio(heavy, 2000)
+	assert.Greater(t, heavyRatio, 0.75)
+	assert.Greater(t, heavyRatio, mediumRatio)
+}
+
+func TestGoogleBreakerMixedBucketsAcrossWindow(t *testing.T) {
+	// Every bucket mixes failures and successes: before the fix the streak
+	// counters reset to zero on each mixed bucket and the breaker stayed
+	// lenient; now every failing bucket is counted across the whole window.
+	b := newProductionGoogleBreaker()
+	for i := 0; i < testBuckets; i++ {
+		for j := 0; j < 90; j++ {
+			b.markFailure()
+		}
+		for j := 0; j < 10; j++ {
+			b.markSuccess()
+		}
+		time.Sleep(testInterval)
+	}
+
+	result := b.history()
+	assert.Greater(t, result.failingBuckets, int64(testBuckets/2))
+	assert.Equal(t, int64(0), result.workingBuckets)
+
+	var dropped int
+	const trials = 2000
+	for i := 0; i < trials; i++ {
+		if err := b.accept(); err != nil {
+			dropped++
+		}
+	}
+	assert.Greater(t, float64(dropped)/trials, 0.7)
+}
+
+func TestGoogleBreakerLowVolumeFailure(t *testing.T) {
+	b := getGoogleBreaker()
+	// one or two failures on a low-traffic service must not open the breaker.
+	b.markSuccess()
+	b.markFailure()
+	b.markFailure()
+	for i := 0; i < 100; i++ {
+		assert.Nil(t, b.accept())
+	}
+}
+
+func TestGoogleBreakerShortFailureBurst(t *testing.T) {
+	b := newProductionGoogleBreaker()
+	// healthy history first
+	for i := 0; i < testBuckets; i++ {
+		for j := 0; j < 100; j++ {
+			b.markSuccess()
+		}
+		time.Sleep(testInterval)
+	}
+	// a few tens of milliseconds of consecutive failures
+	for i := 0; i < 2; i++ {
+		for j := 0; j < 100; j++ {
+			b.markFailure()
+		}
+		time.Sleep(testInterval)
+	}
+
+	var dropped int
+	const trials = 2000
+	for i := 0; i < trials; i++ {
+		if err := b.accept(); err != nil {
+			dropped++
+		}
+	}
+	// most requests still pass because the healthy history dominates the window.
+	assert.Less(t, float64(dropped)/trials, 0.2)
+}
+
+func TestGoogleBreakerRecoveryTime(t *testing.T) {
+	b := getGoogleBreaker()
+	markSuccess(b, 100)
+	markFailed(b, 100000)
+	time.Sleep(testInterval * 2)
+	verify(t, func() bool {
+		return b.accept() != nil
+	})
+
+	// The outage is over: requests that get through now succeed, like real
+	// traffic. Probe successes age the failure history out of the window.
+	start := time.Now()
+	deadline := start.Add(time.Second * 2)
+	recovered := false
+	for time.Now().Before(deadline) {
+		if err := b.accept(); err != nil {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+
+		b.markSuccess()
+		var allowed int
+		for i := 0; i < 20; i++ {
+			if err := b.accept(); err == nil {
+				allowed++
+				b.markSuccess()
+			}
+		}
+		if allowed == 20 {
+			recovered = true
+			break
+		}
+	}
+
+	if !recovered {
+		t.Fatal("breaker did not recover within 2s")
+	}
+
+	// recovery happens within one window plus the probing interval, and once
+	// recovered the breaker lets the whole traffic through in a single step.
+	assert.Less(t, time.Since(start), testInterval*time.Duration(testBuckets)+forcePassDuration)
+	var droppedAfterRecovery int
+	for i := 0; i < 1000; i++ {
+		if err := b.accept(); err != nil {
+			droppedAfterRecovery++
+		}
+		b.markSuccess()
+	}
+	assert.Zero(t, droppedAfterRecovery)
 }
 
 func BenchmarkGoogleBreakerAllow(b *testing.B) {

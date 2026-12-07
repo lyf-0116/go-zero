@@ -136,14 +136,17 @@ func (b *googleBreaker) history() windowResult {
 	b.stat.Reduce(func(b *bucket) {
 		result.accepts += b.Success
 		result.total += b.Sum
-		if b.Failure > 0 {
-			result.workingBuckets = 0
-		} else if b.Success > 0 {
+		// A bucket is a working bucket only when all of its requests succeed,
+		// so that a bucket mixing successes with failures is never treated as
+		// healthy and does not slow down the recovery decision.
+		if b.Failure == 0 && b.Success > 0 {
 			result.workingBuckets++
 		}
-		if b.Success > 0 {
-			result.failingBuckets = 0
-		} else if b.Failure > 0 {
+		// Any failure makes the bucket a failing bucket, even when a few
+		// successes are interleaved in the same bucket. Counting every such
+		// bucket makes the drop ratio track the actual failure rate instead
+		// of only reacting to windows that fail completely.
+		if b.Failure > 0 {
 			result.failingBuckets++
 		}
 	})
